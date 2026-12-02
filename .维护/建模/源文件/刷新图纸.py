@@ -8,7 +8,23 @@ import argparse,subprocess,shutil,os,json,hashlib,zipfile,uuid,re
 import xml.etree.ElementTree as ET
 
 here=Path(__file__).resolve().parent;internal=here.parent;repo=internal.parents[1];delivery=repo/'图纸与模型'
-parser=argparse.ArgumentParser();parser.add_argument('--rebuild-model',action='store_true');parser.add_argument('--audit-only',action='store_true');parser.add_argument('--guard',action='store_true',help='主缸围挡独立总装');args=parser.parse_args()
+parser=argparse.ArgumentParser()
+parser.add_argument('--rebuild-model',action='store_true')
+parser.add_argument('--audit-only',action='store_true')
+model=parser.add_mutually_exclusive_group()
+model.add_argument('--guard',action='store_true',help='主缸围挡独立总装')
+model.add_argument('--aquascape',action='store_true',help='造景石与珊瑚摆位模型')
+parser.add_argument('--mesh',type=Path,help='造景石 OBJ 网格，默认使用建模数据')
+parser.add_argument('--sites',type=Path,help='珊瑚支架坐标 JSON，默认使用建模数据')
+args=parser.parse_args()
+if args.aquascape:
+    if not args.rebuild_model or args.audit_only:
+        parser.error('造景石模型发布使用 --aquascape --rebuild-model')
+    from 造景发布 import publish_aquascape
+    publish_aquascape(repo, here, delivery, mesh=args.mesh, sites=args.sites)
+    raise SystemExit(0)
+if args.mesh or args.sites:
+    parser.error('--mesh 和 --sites 需要配合 --aquascape')
 if args.guard:
     if not args.rebuild_model or args.audit_only:
         parser.error('围挡总装发布使用 --guard --rebuild-model')

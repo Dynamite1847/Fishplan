@@ -1,0 +1,295 @@
+# coding: utf-8
+"""Build or cold-test the standalone model for planning coral placement."""
+
+import json
+import math
+import os
+from pathlib import Path
+import traceback
+
+import FreeCAD as App
+import FreeCADGui as Gui
+import Mesh
+import Part
+from PySide import QtCore, QtWidgets
+from pivy import coin  # Registers the camera node type returned by FreeCAD.
+
+
+V = App.Vector
+RUN = Path(os.environ['FISHPLAN_AQUASCAPE_RUN'])
+MODEL = RUN / '造景石与珊瑚摆位.FCStd'
+PHASE = os.environ['FISHPLAN_AQUASCAPE_PHASE']
+STONE_ORIGIN = (64, 67, 0)
+STONE_SIZE = (440, 300, 270)
+GLASS = (0.44, 0.65, 0.68)
+CORAL_RADIUS = 20
+CONFIDENCE_LABELS = {
+    'high': '高', 'medium-high': '中高', 'medium': '中', 'moderate': '中',
+    'medium-low': '中低', 'low': '低',
+}
+
+
+def group(doc, name, label):
+    item = doc.addObject('App::DocumentObjectGroup', name)
+    item.Label = label
+    return item
+
+
+def describe(item, text):
+    item.addProperty('App::PropertyString', 'DesignBasis', '说明')
+    item.DesignBasis = text
+    item.setEditorMode('DesignBasis', 1)
+
+
+def add_site_metadata(item, site):
+    item.addProperty('App::PropertyInteger', 'SiteNumber', '支架信息', '对应的支架编号')
+    item.SiteNumber = site['id']
+    item.setEditorMode('SiteNumber', 1)
+    if site.get('region'):
+        item.addProperty('App::PropertyString', 'Region', '支架信息', '支架所在区域')
+        item.Region = str(site['region'])
+        item.setEditorMode('Region', 1)
+    if site.get('confidence') is not None:
+        confidence = str(site['confidence'])
+        key = confidence.strip().lower().replace('_', '-').replace(' ', '-')
+        item.addProperty('App::PropertyString', 'Confidence', '支架信息', '视频判读置信度')
+        item.Confidence = CONFIDENCE_LABELS.get(key, confidence)
+        item.setEditorMode('Confidence', 1)
+
+
+def reference(doc, container, name, label, shape, color, transparency, note):
+    item = doc.addObject('Part::Feature', name)
+    item.Label = label
+    item.Shape = shape
+    item.ViewObject.ShapeColor = color
+    item.ViewObject.LineColor = color
+    item.ViewObject.Transparency = transparency
+    describe(item, note)
+    container.addObject(item)
+    return item
+
+
+def box(length, depth, height, x=0, y=0, z=0):
+    return Part.makeBox(length, depth, height, V(x, y, z))
+
+
+def outline(z, x=0, y=0, width=584, depth=434):
+    return Part.makePolygon([
+        V(x, y, z), V(x + width, y, z), V(x + width, y + depth, z),
+        V(x, y + depth, z), V(x, y, z),
+    ])
+
+
+def sphere(doc, container, name, label, center, radius, color, transparency=0):
+    item = doc.addObject('Part::Sphere', name)
+    item.Label = label
+    item.Placement.Base = center
+    item.Radius = radius
+    item.ViewObject.ShapeColor = color
+    item.ViewObject.Transparency = transparency
+    item.ViewObject.DisplayMode = 'Flat Lines'
+    container.addObject(item)
+    return item
+
+
+def stone_bounds(mesh):
+    bounds = mesh.BoundBox
+    return (bounds.XMin, bounds.YMin, bounds.ZMin, bounds.XMax, bounds.YMax, bounds.ZMax)
+
+
+def close_to_expected(actual, expected, tolerance):
+    return all(abs(a - b) <= tolerance for a, b in zip(actual, expected))
+
+
+def read_sites():
+    sites = json.loads((RUN / 'inputs' / 'sites.json').read_text())['sites']
+    ids = set()
+    for site in sites:
+        number = site['id']
+        if type(number) is not int or number < 1 or number in ids:
+            raise ValueError(f'支架编号须为唯一正整数：{number!r}')
+        ids.add(number)
+        for axis, maximum in zip('xyz', STONE_SIZE):
+            value = site[axis]
+            if not (math.isfinite(value) and -3 <= value <= maximum + 3):
+                raise ValueError(f'支架 {number} 的 {axis} 超出造景石范围：{value!r}')
+        diameter = site.get('diameter')
+        if diameter is not None and not (math.isfinite(diameter) and diameter > 0):
+            raise ValueError(f'支架 {number} 的参考直径须为正数：{diameter!r}')
+    return sorted(sites, key=lambda site: site['id'])
+
+
+def site_center(site):
+    return V(*(site[axis] + offset for axis, offset in zip('xyz', STONE_ORIGIN)))
+
+
+def add_tank(doc):
+    container = group(doc, 'TankReference', '主缸参照')
+    shell = box(600, 450, 500, -8, -8, -8).cut(box(584, 434, 500))
+    glass = reference(doc, container, 'DisplayGlass', '主缸玻璃 600×450×500', shell, GLASS, 95,
+                      '模型原点是内底左前角。X朝右、Y朝后、Z朝上，单位mm。玻璃取名义8mm。')
+    glass.ViewObject.DisplayMode = 'Flat Lines'
+    overflow = box(120, 240, 450, 592, 97, 42).cut(box(104, 224, 450, 600, 105, 50))
+    rear_box = reference(doc, container, 'Overflow', '右侧长背包', overflow, GLASS, 96,
+                         '沿用底滤管路模型中的长背包位置包络。')
+    rear_box.ViewObject.DisplayMode = 'Flat Lines'
+    reference(doc, container, 'Sand', '平均砂面约30', outline(30), (0.63, 0.49, 0.26), 0,
+              '砂面平均高度参照。实际有坡度，也会被虾重新搬动。')
+    reference(doc, container, 'Waterline', '规划水线 Z462', outline(462), (0.30, 0.62, 0.73), 0,
+              '规划水位参照，按实测水位可更新。')
+    burrow = reference(doc, container, 'BurrowArea', '左后虾虎窝范围（试摆）',
+                       outline(3, 29, 263, 142, 142), (0.51, 0.37, 0.27), 0,
+                       '来自缸体方案的建议范围，现场洞窝按实际位置。')
+    burrow.ViewObject.Visibility = False
+
+
+def build():
+    source_mesh = Mesh.Mesh(str(RUN / 'inputs' / 'stone.obj'))
+    expected_bounds = (0, 0, 0, *STONE_SIZE)
+    if not source_mesh.CountFacets or not close_to_expected(stone_bounds(source_mesh), expected_bounds, 3):
+        raise ValueError(f'造景网格未按 440×300×270 局部包络校正：{stone_bounds(source_mesh)}')
+
+    doc = App.newDocument('AquascapeCoralPlanning')
+    doc.Label = '造景石与珊瑚摆位'
+    add_tank(doc)
+    rock = doc.addObject('Mesh::Feature', 'Rock')
+    rock.Label = '整组爪哇石 440×300×270'
+    rock.Mesh = source_mesh
+    rock.Placement.Base = V(*STONE_ORIGIN)
+    rock.ViewObject.ShapeColor = (0.76, 0.66, 0.51)
+    rock.ViewObject.DisplayMode = 'Shaded'
+    describe(rock, '依据商家视频与名义外包尺寸建模。缸内位置采用方案试摆坐标，遮挡处以近似面补足。')
+
+    supports = group(doc, 'SupportMarkers', '珊瑚支架坐标')
+    labels = group(doc, 'SupportNumbers', '支架数字标签')
+    corals = group(doc, 'CoralPlanning', '珊瑚占位（选编号按空格显示）')
+    sites = read_sites()
+    for site in sites:
+        number = site['id']
+        center = site_center(site)
+        label = str(number)
+        marker = sphere(doc, supports, f'Support{number:02d}', label, center, 3.5, (0.14, 0.63, 0.57))
+        describe(marker, '标记球心为视频估计的支架中心。球体仅供选中与定位。')
+        add_site_metadata(marker, site)
+        if site.get('diameter') is not None:
+            marker.addProperty('App::PropertyLength', 'EstimatedDiameter', '参考', '从画面估算的支架直径')
+            marker.EstimatedDiameter = site['diameter']
+            marker.setEditorMode('EstimatedDiameter', 1)
+        caption = doc.addObject('App::Annotation', f'Number{number:02d}')
+        caption.Label = label
+        caption.LabelText = [label]
+        caption.Position = center + V(6, 0, 6)
+        caption.ViewObject.FontSize = 17
+        labels.addObject(caption)
+
+        sample = sphere(doc, corals, f'Coral{number:02d}', label, center + V(0, 0, CORAL_RADIUS),
+                        CORAL_RADIUS, (0.44, 0.53, 0.90), 62)
+        sample.setExpression('Placement.Base.x', f'{marker.Name}.Placement.Base.x')
+        sample.setExpression('Placement.Base.y', f'{marker.Name}.Placement.Base.y')
+        sample.setExpression('Placement.Base.z', f'{marker.Name}.Placement.Base.z + Radius')
+        add_site_metadata(sample, site)
+        describe(sample, '示例半径20mm。按珊瑚展开范围编辑 Radius（半径），球底会随半径调整并留在支架高度。')
+        sample.ViewObject.Visibility = False
+
+    doc.recompute()
+    view = Gui.activeDocument().activeView()
+    view.setCameraType('Orthographic')
+    view.setAnimationEnabled(False)
+    views = (('左视', view.viewLeft), ('俯视', view.viewTop), ('正视', view.viewFront))
+    labels.ViewObject.Visibility = False
+    supports.ViewObject.Visibility = False
+    for name, direction in views:
+        direction()
+        view.fitAll()
+        camera = view.getCameraNode()
+        camera.height.setValue(620)
+        Gui.updateGui()
+        view.saveImage(str(RUN / f'{name}-预览.png'), 1280, 960, 'White')
+        if name == '俯视':
+            camera_x, camera_y, _ = camera.position.getValue().getValue()
+            top_view = {'camera_xy': [camera_x, camera_y], 'height_mm': camera.height.getValue(),
+                        'stone_origin_xy': STONE_ORIGIN[:2], 'stone_size_mm': STONE_SIZE}
+            (RUN / 'top-view.json').write_text(json.dumps(top_view))
+    supports.ViewObject.Visibility = True
+    view.viewFront()
+    view.fitAll()
+    doc.saveAs(str(MODEL))
+    (RUN / 'build.json').write_text(json.dumps({'facets': source_mesh.CountFacets}, ensure_ascii=False))
+
+
+def audit():
+    candidates = [doc for doc in App.listDocuments().values() if Path(doc.FileName).resolve() == MODEL.resolve()]
+    assert len(candidates) == 1, [(doc.Name, doc.FileName) for doc in App.listDocuments().values()]
+    doc = candidates[0]
+    assert not doc.Partial
+    assert Gui.activeDocument().activeView() is not None
+    assert Path(App.getUserCachePath()).resolve() == (RUN / 'audit-cache').resolve()
+    facets = json.loads((RUN / 'build.json').read_text())['facets']
+    assert doc.Rock.Mesh.CountFacets == facets and facets > 0
+    placed_bounds = (*STONE_ORIGIN, *(origin + length for origin, length in zip(STONE_ORIGIN, STONE_SIZE)))
+    actual_bounds = stone_bounds(doc.Rock.Mesh)
+    assert close_to_expected(actual_bounds, placed_bounds, 3), actual_bounds
+    sites = read_sites()
+    assert len(doc.SupportMarkers.Group) == len(sites) == len(doc.SupportNumbers.Group)
+    assert len(doc.CoralPlanning.Group) == len(sites)
+    if sites:
+        assert doc.SupportMarkers.ViewObject.Visibility and not doc.SupportNumbers.ViewObject.Visibility
+    for site in sites:
+        number = site['id']
+        marker = doc.getObject(f'Support{number:02d}')
+        caption = doc.getObject(f'Number{number:02d}')
+        coral = doc.getObject(f'Coral{number:02d}')
+        assert (marker.Placement.Base - site_center(site)).Length < 1e-5, number
+        assert caption.LabelText == [str(number)], number
+        assert coral.TypeId == 'Part::Sphere' and not coral.ViewObject.Visibility
+        assert coral.SiteNumber == marker.SiteNumber == number
+        assert coral.getEditorMode('Radius') == []
+        assert (coral.Placement.Base - marker.Placement.Base - V(0, 0, CORAL_RADIUS)).Length < 1e-5
+        if site.get('region'):
+            assert coral.Region == marker.Region == str(site['region'])
+        if site.get('confidence') is not None:
+            assert coral.Confidence == marker.Confidence
+    shapes = [item for item in doc.Objects if item.isDerivedFrom('Part::Feature')]
+    assert all(not item.Shape.isNull() and item.Shape.isValid() for item in shapes)
+    if sites:
+        number = sites[0]['id']
+        sample = doc.getObject(f'Coral{number:02d}')
+        marker = doc.getObject(f'Support{number:02d}')
+        Gui.Selection.addSelection(doc.Name, sample.Name)
+        Gui.runCommand('Std_ToggleVisibility')
+        assert sample.ViewObject.Visibility
+        Gui.runCommand('Std_ToggleVisibility')
+        assert not sample.ViewObject.Visibility
+        Gui.Selection.clearSelection()
+        for radius in (28, CORAL_RADIUS):
+            sample.Radius = radius
+            doc.recompute()
+            assert sample.Radius.Value == radius
+            assert abs(sample.Shape.BoundBox.ZMin - marker.Placement.Base.z) < 1e-5, radius
+    reports = [widget.toPlainText().strip() for widget in Gui.getMainWindow().findChildren(QtWidgets.QTextEdit)
+               if widget.objectName() == 'Report view']
+    assert not any(reports), reports
+    result = {
+        'ok': True, 'partial': False, 'facets': facets, 'sites': len(sites),
+        'coral_placeholders': len(doc.CoralPlanning.Group),
+        'test_radii_mm': [28, CORAL_RADIUS] if sites else [],
+        'stone_bounds_mm': [round(value, 2) for value in actual_bounds],
+    }
+    (RUN / 'audit.json').write_text(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+def execute():
+    try:
+        if PHASE == 'audit':
+            audit()
+        else:
+            build()
+    except Exception:
+        (RUN / f'{PHASE}-error.log').write_text(traceback.format_exc())
+    finally:
+        for name in list(App.listDocuments()):
+            App.closeDocument(name)
+        QtCore.QTimer.singleShot(0, Gui.getMainWindow().close)
+
+
+QtCore.QTimer.singleShot(1100, execute)
